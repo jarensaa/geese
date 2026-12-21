@@ -87,6 +87,11 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      - name: Let Go fetch the version the branch needs
+        # That go.mod is the default branch's. An update may need a newer
+        # Go, which setup-go keeps go from fetching. go checks what it
+        # fetches against Go's checksum database.
+        run: echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
       - name: Install what Claude's sandbox needs
         # Ubuntu's AppArmor otherwise keeps bubblewrap from making the
         # sandbox. The sandbox can only open directories that exist.
