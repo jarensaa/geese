@@ -54,6 +54,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/jarensaa/geese"
 	"github.com/jarensaa/geese/geesehttp"
@@ -108,7 +109,12 @@ func main() {
 	mux.Handle("GET /api/capabilities", geesehttp.Capabilities(flock))
 
 	// Every request is admitted to the flock, so a migration waits for it.
-	server := &http.Server{Addr: cmp.Or(os.Getenv("ADDR"), ":8080"), Handler: geesehttp.Guard(flock, mux)}
+	server := &http.Server{
+		Addr:              cmp.Or(os.Getenv("ADDR"), ":8080"),
+		Handler:           geesehttp.Guard(flock, mux),
+		ReadHeaderTimeout: 10 * time.Second, // or slow clients could hold connections open
+		IdleTimeout:       2 * time.Minute,
+	}
 	go func() {
 		if err := server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 			panic(err)
