@@ -85,11 +85,11 @@ func (f *Flock) TryRaiseFloor(ctx context.Context) error {
 	if floor.Valid && floor.Int64 >= f.release.Int64 {
 		return nil
 	}
-	release, leading, err := f.lead(ctx)
-	if err != nil || !leading {
+	leader, err := f.lead(ctx)
+	if err != nil || leader == nil {
 		return err
 	}
-	defer release()
+	defer leader.release()
 
 	tx, _, err := f.coordinated(ctx)
 	if err != nil {

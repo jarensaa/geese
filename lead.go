@@ -15,33 +15,59 @@ import (
 )
 
 // One goose leads at a time: whoever holds the leader's lock, and only in calm
-// weather. The leader alone migrates the schema, switches capabilities on and
-// raises the oldest page served. When it lands, or its lock's connection drops,
-// another takes over.
+// weather, except to see through a heading a leader left. The leader alone
+// migrates the schema, switches capabilities on and raises the oldest page
+// served. When it lands, or its lock's connection drops, another takes over.
 
-// lead makes this goose the leader, once the weather is calm. It reports false
-// when another goose leads or the weather isn't calm; release lets go.
-func (f *Flock) lead(ctx context.Context) (release func(), leading bool, err error) {
+// leadership is the leader's lock, held by a connection of its own.
+type leadership struct{ conn *sql.Conn }
+
+// takeLead takes the leader's lock, whatever the weather. It returns nil when
+// another goose leads.
+func (f *Flock) takeLead(ctx context.Context) (*leadership, error) {
 	conn, err := f.db.Conn(ctx)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	var acquired bool
 	if err = conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, leaderLock).Scan(&acquired); err != nil || !acquired {
 		conn.Close()
-		return nil, false, err
+		return nil, err
 	}
-	release = func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		conn.ExecContext(ctx, `SELECT pg_advisory_unlock($1)`, leaderLock)
-		conn.Close()
+	return &leadership{conn: conn}, nil
+}
+
+// lead makes this goose the leader, once the weather is calm. It returns nil
+// when another goose leads or the weather isn't calm.
+func (f *Flock) lead(ctx context.Context) (*leadership, error) {
+	leader, err := f.takeLead(ctx)
+	if err != nil || leader == nil {
+		return nil, err
 	}
 	if calm, err := f.weather.Calm(ctx); err != nil || !calm {
-		release()
-		return nil, false, err
+		leader.release()
+		return nil, err
 	}
-	return release, true, nil
+	return leader, nil
+}
+
+// release lets go of the lead.
+func (l *leadership) release() {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	l.conn.ExecContext(ctx, `SELECT pg_advisory_unlock($1)`, leaderLock)
+	l.conn.Close()
+}
+
+// held says whether this goose still leads: the lock lives as long as its
+// connection, so a connection that answers holds it. Asked while holding the
+// coordination lock, the answer stands until that's released, as a next leader
+// decides nothing without it.
+func (l *leadership) held(ctx context.Context) error {
+	if _, err := l.conn.ExecContext(ctx, `SELECT 1`); err != nil {
+		return fmt.Errorf("geese: lost the lead: %w", err)
+	}
+	return nil
 }
 
 // errMixedFlock is why a leader waits: a goose it can hear speaks another
@@ -83,15 +109,22 @@ func (f *Flock) unanimous(ctx context.Context, tx *sql.Tx) error {
 // migration that asked for downtime runs instead once every goose heard has
 // roosted: stopped serving, with nothing running. A migration that fails
 // changes nothing, and the next attempt waits (retryAfter).
+//
+// A heading already set is one a leader left, as when its process was killed:
+// it's seen through in any weather. Every goose heard could serve it when it
+// was set, and it has kept out the others since; and a rollout can wait on it,
+// as a rolled-back image can't join until it's cleared, so waiting for calm
+// could wait for good.
 func (f *Flock) TryMigrate(ctx context.Context) error {
 	if f.Version() >= f.window.Latest && !f.headingSet.Load() {
 		return nil
 	}
-	release, leading, err := f.lead(ctx)
-	if err != nil || !leading {
+	leader, err := f.takeLead(ctx)
+	if err != nil || leader == nil {
 		return err
 	}
-	defer release()
+	defer leader.release()
+	calm, weatherErr := f.weather.Calm(ctx)
 
 	// The last check of versions and geese, and the heading, are serialized with every honk.
 	tx, current, err := f.coordinated(ctx)
@@ -103,6 +136,24 @@ func (f *Flock) TryMigrate(ctx context.Context) error {
 	var waiting bool
 	if err = tx.QueryRowContext(ctx, `SELECT heading_for,failed_for,coalesce(retry_at > clock_timestamp(),false) FROM geese_flight WHERE id=true FOR UPDATE`).Scan(&heading, &failedFor, &waiting); err != nil {
 		return err
+	}
+	if !heading.Valid && (weatherErr != nil || !calm) {
+		return weatherErr
+	}
+	// Past the heading: the schema was migrated on from outside the flock, as an
+	// offline migration does. The heading is stale. No leg is written for it, as
+	// the flock can't say how the schema got there.
+	if heading.Valid && current > heading.Int64 {
+		if _, err = tx.ExecContext(ctx, `UPDATE geese_flight SET heading_for=NULL,dropping='{}',roosting=false,failed_for=NULL,failures=0,retry_at=NULL,failure=NULL
+			WHERE id=true`); err != nil {
+			return err
+		}
+		if err = tx.Commit(); err != nil {
+			return err
+		}
+		f.headingSet.Store(false)
+		slog.Info("geese: cleared a heading the schema is already past", "heading", heading.Int64, "version", current)
+		return nil
 	}
 	// Arrived, by a leader that didn't live to say so: say so.
 	if heading.Valid && current == heading.Int64 {
@@ -181,6 +232,11 @@ func (f *Flock) TryMigrate(ctx context.Context) error {
 	defer failTx.Rollback()
 	if version >= target {
 		return nil
+	}
+	// Another goose may lead by now, and be migrating under the same heading:
+	// only the leader clears it. If none does, the next one sees it through.
+	if lost := leader.held(failCtx); lost != nil {
+		return errors.Join(fmt.Errorf("geese: migrate to %d: %w", target, err), lost)
 	}
 	return f.fail(failCtx, failTx, current, target, fmt.Errorf("geese: migrate to %d: %w", target, err))
 }
@@ -307,58 +363,44 @@ func (f *Flock) TryActivate(ctx context.Context) error {
 	if !slices.ContainsFunc(f.capabilities, func(capability Capability) bool { return !slices.Contains(currentActive, capability.Name) }) {
 		return nil
 	}
-	release, leading, err := f.lead(ctx)
-	if err != nil || !leading {
+	leader, err := f.lead(ctx)
+	if err != nil || leader == nil {
 		return err
 	}
-	defer release()
+	defer leader.release()
 
-	tx, version, err := f.coordinated(ctx)
+	// Prerequisites are checked without the coordination lock, which every honk
+	// waits for: a check that takes long, as one that reads a whole table does,
+	// would ground the flock.
+	tx, candidates, err := f.activatable(ctx)
+	if err != nil {
+		return err
+	}
+	tx.Rollback()
+	ready := map[string]bool{}
+	for _, capability := range candidates {
+		if ready[capability.Name], err = f.prerequisite(ctx, capability); err != nil {
+			return fmt.Errorf("geese: check capability %s's prerequisite: %w", capability.Name, err)
+		}
+	}
+	if !slices.ContainsFunc(candidates, func(capability Capability) bool { return ready[capability.Name] }) {
+		return nil
+	}
+
+	// The flock may have changed meanwhile: what it serves is checked again.
+	tx, candidates, err = f.activatable(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	var heading sql.NullInt64
-	var encoded string
-	if err = tx.QueryRowContext(ctx, `SELECT heading_for,to_json(active_capabilities)::text FROM geese_flight WHERE id=true FOR UPDATE`).Scan(&heading, &encoded); err != nil {
-		return err
-	}
-	active, err := decodeCapabilities(encoded)
-	if err != nil {
-		return err
-	}
-	if heading.Valid {
-		return nil
-	}
-	if err = f.unanimous(ctx, tx); err != nil {
-		return err
-	}
 	activated := []string{}
-	for _, capability := range f.capabilities {
-		if version < capability.MinimumSchema || slices.Contains(active, capability.Name) {
-			continue
-		}
-		if capability.Ready != nil {
-			ready, readyErr := capability.Ready(ctx, tx)
-			if readyErr != nil {
-				return fmt.Errorf("geese: check capability %s's prerequisite: %w", capability.Name, readyErr)
-			}
-			if !ready {
-				continue
-			}
-		}
-		var unable int
-		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM geese_flock WHERE heard_until > clock_timestamp()
-			AND NOT ($1 = ANY(capabilities))`, capability.Name).Scan(&unable); err != nil {
-			return err
-		}
-		if unable != 0 {
+	for _, capability := range candidates {
+		if !ready[capability.Name] {
 			continue
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE geese_flight SET active_capabilities=array_append(active_capabilities,$1) WHERE id=true`, capability.Name); err != nil {
 			return err
 		}
-		active = append(active, capability.Name)
 		activated = append(activated, capability.Name)
 	}
 	if err = tx.Commit(); err != nil {
@@ -368,4 +410,63 @@ func (f *Flock) TryActivate(ctx context.Context) error {
 		slog.Info("geese: capability activated", "capability", name)
 	}
 	return nil
+}
+
+// activatable begins a coordinated transaction, and reads which of this
+// image's capabilities may be switched on in it, but for their prerequisites:
+// those not on yet, whose schema is in place, and which every goose heard
+// serves. None may be while the flock is migrating.
+func (f *Flock) activatable(ctx context.Context) (tx *sql.Tx, candidates []Capability, err error) {
+	tx, version, err := f.coordinated(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() {
+		if err != nil {
+			tx.Rollback()
+		}
+	}()
+	var heading sql.NullInt64
+	var encoded string
+	if err = tx.QueryRowContext(ctx, `SELECT heading_for,to_json(active_capabilities)::text FROM geese_flight WHERE id=true FOR UPDATE`).Scan(&heading, &encoded); err != nil {
+		return tx, nil, err
+	}
+	active, err := decodeCapabilities(encoded)
+	if err != nil {
+		return tx, nil, err
+	}
+	if heading.Valid {
+		return tx, nil, nil
+	}
+	if err = f.unanimous(ctx, tx); err != nil {
+		return tx, nil, err
+	}
+	for _, capability := range f.capabilities {
+		if version < capability.MinimumSchema || slices.Contains(active, capability.Name) {
+			continue
+		}
+		var unable int
+		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM geese_flock WHERE heard_until > clock_timestamp()
+			AND NOT ($1 = ANY(capabilities))`, capability.Name).Scan(&unable); err != nil {
+			return tx, nil, err
+		}
+		if unable == 0 {
+			candidates = append(candidates, capability)
+		}
+	}
+	return tx, candidates, nil
+}
+
+// prerequisite says whether a capability's own prerequisite holds, in a
+// read-only transaction of its own.
+func (f *Flock) prerequisite(ctx context.Context, capability Capability) (bool, error) {
+	if capability.Ready == nil {
+		return true, nil
+	}
+	tx, err := f.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	return capability.Ready(ctx, tx)
 }

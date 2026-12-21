@@ -166,7 +166,7 @@ func Compatibility(sources map[string]string, plan geese.FlightPlan, layout Layo
 			problems = append(problems, fmt.Sprintf("%s: compatibility version %d is outside the serving window %d–%d", path, version, plan.MinimumServeVersion, plan.LatestMigrationVersion))
 		}
 		token := fmt.Sprintf("%s.ServeV%d", layout.Tokens, version)
-		if !strings.Contains(sources[path], token) {
+		if !regexp.MustCompile(`\b` + regexp.QuoteMeta(token) + `\b`).MatchString(sources[path]) {
 			problems = append(problems, fmt.Sprintf("%s: missing the compile-time %s guard", path, token))
 		}
 	}

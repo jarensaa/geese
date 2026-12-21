@@ -23,7 +23,7 @@ geese.Config{
 }
 ```
 
-The leader switches a capability on once its schema is applied, its `Ready` says so, and every process it hears serves it. It never switches off. When a baseline makes a capability unconditional, its name moves from `Capabilities` to `Retired`: deployed databases still list it, and the image accepts it without reporting it.
+The leader switches a capability on once its schema is applied, its `Ready` says so, and every process it hears serves it. It asks `Ready` again every few seconds until it says yes, in a read-only transaction that holds up nothing else the flock does; one that reads a large table is still better served by an index. It never switches off. When a baseline makes a capability unconditional, its name moves from `Capabilities` to `Retired`: deployed databases still list it, and the image accepts it without reporting it.
 
 ### Refuse what isn't on
 

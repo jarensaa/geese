@@ -688,8 +688,18 @@ func TestDropUnused(t *testing.T) {
 		FROM information_schema.columns WHERE table_schema IN ('public','app')`).Scan(&left); err != nil || left != "public.lists.id" {
 		t.Fatalf("left %q: %v", left, err)
 	}
-	if err := geesetest.DropUnused(ctx, conn, []string{"nothing"}); err == nil {
-		t.Fatal("dropped a name that's nothing")
+	// The release whose migration drops them declares them still.
+	if err := geesetest.DropUnused(ctx, conn, []string{"lists.archived", "invites", "invites.id", "app.tokens", "app.tokens.id"}); err != nil {
+		t.Fatalf("what's already dropped: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE app.notes (id bigint, body text)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := geesetest.DropUnused(ctx, conn, []string{"app.notes.body"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `SELECT body FROM app.notes`); err == nil {
+		t.Fatal("a column of a table in a schema is still there")
 	}
 }
 
