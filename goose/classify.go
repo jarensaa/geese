@@ -151,7 +151,8 @@ func concurrentIndex(statements []string) geese.Change {
 	return geese.Change{Concurrently: true}
 }
 
-var dollarQuote = regexp.MustCompile(`^\$[A-Za-z_]*\$`)
+// dollarQuote opens dollar-quoted text: its tag, if any, is a name without a $.
+var dollarQuote = regexp.MustCompile(`^\$(?:[A-Za-z_[:^ascii:]][0-9A-Za-z_[:^ascii:]]*)?\$`)
 
 // statementsOf splits SQL into its statements, without comments, string
 // literals as '_' and whitespace as single spaces, or says why it can't.
@@ -175,11 +176,11 @@ func statementsOf(sql string) ([]string, string) {
 			i += end
 			b.WriteByte(' ')
 		case strings.HasPrefix(sql[i:], "/*"):
-			end := strings.Index(sql[i+2:], "*/")
+			end := commentEnd(sql[i:])
 			if end < 0 {
 				return nil, "it has a comment that doesn't end"
 			}
-			i += end + 3
+			i += end - 1
 			b.WriteByte(' ')
 		case c == '\'':
 			if i > 0 && strings.ContainsRune("eE", rune(sql[i-1])) && (i == 1 || !isWord(sql[i-2])) {
@@ -217,6 +218,26 @@ func statementsOf(sql string) ([]string, string) {
 	}
 	flush()
 	return statements, ""
+}
+
+// commentEnd is where the block comment that sql starts with ends, or -1. They
+// nest in PostgreSQL: one ends once every comment opened in it has.
+func commentEnd(sql string) int {
+	depth := 0
+	for i := 0; i+1 < len(sql); i++ {
+		switch sql[i : i+2] {
+		case "/*":
+			depth++
+			i++
+		case "*/":
+			depth--
+			i++
+			if depth == 0 {
+				return i + 1
+			}
+		}
+	}
+	return -1
 }
 
 func isWord(c byte) bool {

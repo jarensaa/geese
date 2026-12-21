@@ -43,6 +43,11 @@ DROP TABLE scratch;`, "", nil},
 ALTER TABLE lists ADD COLUMN note text DEFAULT 'not null; DROP TABLE lists';
 CREATE TABLE "odd;name" (id bigint);`, "", nil},
 
+		{"comments in a comment", "-- +goose Up\n/* a /* b */ /**/ DROP TABLE items; */ DROP TABLE lists;", "", []string{"lists"}},
+		{"a drop after a quote in a comment in a comment", `-- +goose Up
+COMMENT ON TABLE lists IS /* /* */ ' */ NULL;
+DROP TABLE lists; --'`, "", []string{"lists"}},
+
 		{"a table made if it isn't there", "-- +goose Up\nCREATE TABLE IF NOT EXISTS notes (id bigint);", "", nil},
 		{"new tables, one a partition of the other", `-- +goose Up
 CREATE TABLE events (id bigint) PARTITION BY RANGE (id);
@@ -78,6 +83,9 @@ ALTER TABLE items VALIDATE CONSTRAINT items_list;`, "a migration of its own", ni
 		{"data", "-- +goose Up\nUPDATE lists SET name = 'x';", "can't tell", nil},
 		{"a function", "-- +goose Up\n-- +goose StatementBegin\nCREATE FUNCTION f() RETURNS int AS $$ SELECT 1; $$ LANGUAGE sql;\n-- +goose StatementEnd", "StatementBegin", nil},
 		{"dollar quotes", "-- +goose Up\nCOMMENT ON TABLE lists IS $$x$$;", "dollar", nil},
+		{"dollar quotes with a digit in their tag, hiding a drop", "-- +goose Up\nCOMMENT ON TABLE lists IS $v1$it's$v1$;\nDROP TABLE lists; --'", "dollar", nil},
+		{"dollar quotes with a letter beyond ASCII in their tag", "-- +goose Up\nCOMMENT ON TABLE lists IS $é$it's$é$;\nDROP TABLE lists; --'", "dollar", nil},
+		{"a comment in a comment that doesn't end", "-- +goose Up\n/* /* */ DROP TABLE lists;", "doesn't end", nil},
 		{"outside a transaction", "-- +goose NO TRANSACTION\n-- +goose Up\nCREATE TABLE notes (id bigint);", "outside a transaction", nil},
 		{"an index built concurrently, without its leftovers dropped first", "-- +goose NO TRANSACTION\n-- +goose Up\nCREATE INDEX CONCURRENTLY lists_name ON lists (name);", "outside a transaction", nil},
 		{"an index built concurrently, if it isn't there", "-- +goose NO TRANSACTION\n-- +goose Up\nDROP INDEX CONCURRENTLY IF EXISTS lists_name;\nCREATE INDEX CONCURRENTLY IF NOT EXISTS lists_name ON lists (name);", "outside a transaction", nil},
