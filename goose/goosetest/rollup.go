@@ -180,7 +180,7 @@ func excluded(m goose.Migrations) []string {
 	if table == "" {
 		table = goose.DefaultTable
 	}
-	return []string{table, "geese_flock", "geese_flight", "schema_instances", "schema_upgrade_state"}
+	return []string{table, "geese_flock", "geese_flight", "geese_journey", "schema_instances", "schema_upgrade_state"}
 }
 
 // migrationVersions lists the SQL migration versions in a directory, in order.
@@ -245,9 +245,12 @@ func catalog(t *testing.T, ctx context.Context, db *sql.DB, exclude []string) ma
   FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
   WHERE n.nspname='public' AND c.relkind IN ('r','p','v','m','f') AND NOT (c.relname::text = ANY($1))
   UNION ALL
-  SELECT 'column', table_name||'.'||column_name,
-    jsonb_build_object('type',data_type,'udt',udt_name,'nullable',is_nullable,'default',column_default,'identity',is_identity)::text AS definition
-  FROM information_schema.columns WHERE table_schema='public' AND NOT (table_name::text = ANY($1))
+  SELECT 'column', c.relname||'.'||a.attname,
+    jsonb_build_object('type',format_type(a.atttypid,a.atttypmod),'collation',a.attcollation::regcollation::text,'nullable',NOT a.attnotnull,
+      'default',pg_get_expr(d.adbin,d.adrelid),'identity',a.attidentity,'generated',a.attgenerated)::text AS definition
+  FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+  LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+  WHERE n.nspname='public' AND c.relkind IN ('r','p','v','m','f') AND a.attnum>0 AND NOT a.attisdropped AND NOT (c.relname::text = ANY($1))
   UNION ALL
   SELECT 'index', indexname, indexdef FROM pg_indexes WHERE schemaname='public' AND NOT (tablename::text = ANY($1))
   UNION ALL
@@ -275,7 +278,8 @@ func catalog(t *testing.T, ctx context.Context, db *sql.DB, exclude []string) ma
   FROM pg_sequences WHERE schemaname='public'
     AND NOT EXISTS (SELECT 1 FROM unnest($1::text[]) excluded WHERE sequencename LIKE replace(excluded,'_','\_')||'\_%')
 ) catalog ORDER BY kind,name`
-	rows, err := db.QueryContext(ctx, query, exclude)
+	// Never nil: that's NULL to PostgreSQL, which would leave everything out.
+	rows, err := db.QueryContext(ctx, query, append([]string{}, exclude...))
 	if err != nil {
 		t.Fatal(err)
 	}

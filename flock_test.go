@@ -31,6 +31,20 @@ func TestGroundingCancelsWorkInFlightAndAdmitsNoMore(t *testing.T) {
 	}
 }
 
+// Work refused while a goose is grounded doesn't undo the honk that would put
+// it back in the air.
+func TestRefusingWorkDoesntKeepAGooseGrounded(t *testing.T) {
+	live := readyFlock()
+	live.ground()
+	epoch := live.epoch()
+	if _, _, err := live.Admit(context.Background()); !errors.Is(err, ErrGrounded) {
+		t.Fatalf("admitted while grounded: %v", err)
+	}
+	if !live.keepUntil(epoch, time.Now().Add(time.Minute)) || !live.Ready() {
+		t.Fatal("refused work undid a honk under way")
+	}
+}
+
 func TestOwnDeadlineGroundsAGooseWhoseHonkIsntHeard(t *testing.T) {
 	live := &Flock{requests: map[uint64]context.CancelFunc{}}
 	live.keepUntil(live.epoch(), time.Now().Add(50*time.Millisecond))

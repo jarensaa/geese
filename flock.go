@@ -46,7 +46,9 @@ func (w Window) valid() bool {
 // Capability is something the API promises once its schema is in place and
 // every goose in the flock serves it: a feature switches on for the whole
 // deployment at once. Ready may check a completed backfill or another
-// prerequisite, in the activation's transaction.
+// prerequisite: the leader asks it just before the activation, in a read-only
+// transaction that holds up no one, and only once the schema is in place and
+// every goose heard serves the capability.
 type Capability struct {
 	Name          string
 	MinimumSchema int64
@@ -411,10 +413,13 @@ func (f *Flock) Capabilities(ctx context.Context) (Capabilities, error) {
 		return Capabilities{}, err
 	}
 	serving, err := f.serves(ctx, tx, version)
-	if err == nil {
-		err = f.checkActiveCapabilities(active, serving)
-	}
 	if err != nil {
+		if errors.Is(err, ErrSchemaUnserved) {
+			f.ground()
+		}
+		return Capabilities{}, err
+	}
+	if err = f.checkActiveCapabilities(active, serving); err != nil {
 		f.ground()
 		return Capabilities{}, err
 	}

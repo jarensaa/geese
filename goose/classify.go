@@ -19,6 +19,11 @@ import (
 // after dropping what a failed build of it left. Anything else, and anything
 // it can't read for certain, it says disrupts.
 //
+// It reads what a statement does to the table, not to the data code writes: a
+// constraint added NOT VALID, or a unique index, refuses new rows that break
+// it from then on, so the author sees to it that the code already serving, and
+// any image it may be rolled back to, writes none.
+//
 // A migration marked -- +geese downtime asks for the flock to stop serving
 // while it runs, and may then change anything, as long as it runs in a
 // transaction.
@@ -224,15 +229,18 @@ const (
 )
 
 var (
-	createTable       = regexp.MustCompile(`(?i)^create (?:unlogged )?table (?:if not exists )?(` + name + `) ?\(`)
+	createTable       = regexp.MustCompile(`(?i)^create (?:unlogged )?table (if not exists )?(` + name + `) ?\(`)
+	fromQuery         = regexp.MustCompile(`(?i)\bas\b`)
+	attaches          = regexp.MustCompile(`(?i)\b(?:attach partition|inherit) (` + name + `)`)
 	inheriting        = regexp.MustCompile(`(?i)\b(?:partition of|inherits)\b`)
 	createIndex       = regexp.MustCompile(`(?i)^create (?:unique )?index (?:if not exists )?(?:` + ident + ` )?on (?:only )?(` + name + `)`)
 	alterTable        = regexp.MustCompile(`(?i)^alter table (?:if exists )?(?:only )?(` + name + `) (.+)$`)
 	addConstraint     = regexp.MustCompile(`(?i)^add constraint ` + ident + ` (?:foreign key|check)\b.* not valid$`)
 	validate          = regexp.MustCompile(`(?i)^validate constraint ` + ident + `$`)
 	addColumn         = regexp.MustCompile(`(?i)^add (?:column )?(?:if not exists )?(` + ident + `) (.+)$`)
-	tableConstraint   = regexp.MustCompile(`(?i)^add (?:constraint|primary key|unique|foreign key|check|exclude)\b`)
+	tableConstraint   = regexp.MustCompile(`(?i)^add (?:constraint|primary key|unique|foreign key|check|exclude|not null)\b`)
 	checksRows        = regexp.MustCompile(`(?i)\b(?:primary key|unique|references|check|exclude)\b`)
+	serial            = regexp.MustCompile(`(?i)^"?(?:(?:small|big)?serial|serial[248])"?(?: |$)`)
 	generated         = regexp.MustCompile(`(?i)\bgenerated\b`)
 	columnDefault     = regexp.MustCompile(`(?i)\bdefault (.+?)(?: (?:not null|null|constraint|collate)\b|$)`)
 	constant          = regexp.MustCompile(`(?i)^(?:'_'|-?\d+(?:\.\d+)?|true|false|null)(?: ?:: ?[\w ]+(?:\(\d+(?: ?, ?\d+)?\))?(?:\[\])?)?$`)
@@ -245,10 +253,12 @@ var (
 
 // classify says what one statement drops, or why it disrupts the flock.
 // Tables made earlier in the migration are in created: nothing serving reads
-// them yet.
+// them yet. One made IF NOT EXISTS isn't, as it may have been there before.
 func classify(statement string, created map[string]bool) ([]string, string) {
-	if match := createTable.FindStringSubmatch(statement); match != nil && !inheriting.MatchString(statement) {
-		created[normalize(match[1])] = true
+	if match := createTable.FindStringSubmatch(statement); match != nil && !inheriting.MatchString(statement) && !createsFromQuery(statement) {
+		if match[1] == "" {
+			created[normalize(match[2])] = true
+		}
 		return nil, ""
 	}
 	if match := createIndex.FindStringSubmatch(statement); match != nil {
@@ -260,6 +270,12 @@ func classify(statement string, created map[string]bool) ([]string, string) {
 	if match := alterTable.FindStringSubmatch(statement); match != nil {
 		table, action := normalize(match[1]), match[2]
 		if created[table] {
+			// A table in use joined to a new one is locked, and maybe scanned.
+			for _, attached := range attaches.FindAllStringSubmatch(action, -1) {
+				if other := normalize(attached[1]); !created[other] {
+					return nil, fmt.Sprintf("it joins %s, a new table, to %s, which code already serving may use", table, other)
+				}
+			}
 			return nil, ""
 		}
 		if topLevelComma(action) {
@@ -272,6 +288,9 @@ func classify(statement string, created map[string]bool) ([]string, string) {
 		case addColumn.MatchString(action):
 			column := addColumn.FindStringSubmatch(action)
 			definition := column[2]
+			if serial.MatchString(definition) {
+				return nil, fmt.Sprintf("adding %s.%s, a serial column, rewrites the table", table, normalize(column[1]))
+			}
 			if generated.MatchString(definition) {
 				return nil, fmt.Sprintf("adding %s.%s, a generated column, rewrites the table", table, normalize(column[1]))
 			}
@@ -343,18 +362,36 @@ func names(list string) []string {
 
 // topLevelComma says whether text has a comma outside parentheses.
 func topLevelComma(text string) bool {
-	depth := 0
+	return strings.Contains(topLevel(text), ",")
+}
+
+// createsFromQuery says whether a CREATE TABLE fills the table from a query,
+// which runs while the migration holds the locks it already took.
+func createsFromQuery(statement string) bool {
+	return fromQuery.MatchString(topLevel(statement))
+}
+
+// topLevel is text without what's in parentheses, and with quoted names as "".
+func topLevel(text string) string {
+	var b strings.Builder
+	depth, quoted := 0, false
 	for _, c := range text {
-		switch c {
-		case '(':
+		switch {
+		case c == '"':
+			quoted = !quoted
+		case quoted:
+			continue
+		case c == '(':
 			depth++
-		case ')':
+		case c == ')':
 			depth--
-		case ',':
 			if depth == 0 {
-				return true
+				c = ' '
 			}
 		}
+		if depth == 0 {
+			b.WriteRune(c)
+		}
 	}
-	return false
+	return b.String()
 }

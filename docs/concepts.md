@@ -11,7 +11,7 @@ geese runs those steps for you, and checks them. The processes agree, in the dat
 | **Goose** | One process. It `Join`s the flock and `Fly`s until it `Land`s. |
 | **Honk** | Every two seconds a goose says, in `geese_flock`, the schema versions and capabilities its image serves, what its code no longer touches, and the protocol it speaks. A goose not heard for ten seconds has left the flock. |
 | **Grounded** | A goose that can't honk, or can't serve what the flock has, admits no work and cancels what it had, before the others count it gone. It flies again once a honk is heard. |
-| **Leader** | Whoever holds the leader's advisory lock, and only in **calm weather** (a Kubernetes rollout has settled). It alone migrates, switches capabilities on and raises the oldest page served. When it lands, another takes over. |
+| **Leader** | Whoever holds the leader's advisory lock, and only in **calm weather** (a Kubernetes rollout has settled), unless a leader before it left a migration to finish. It alone migrates, switches capabilities on and raises the oldest page served. When it lands, another takes over. |
 | **Heading** | Where the flock is migrating to. While it's set, a goose that can't serve it, or may still use what the migration drops, can't join. |
 | **Roost** | The flock is down for a migration that asked for downtime: every goose stops serving, with nothing running, until it's done. |
 | **Flight plan** | The migration window, kept in the repository: at most four active migrations, the schema versions an image serves, and what its code no longer touches. |
@@ -24,7 +24,7 @@ geese runs those steps for you, and checks them. The processes agree, in the dat
 4. It sets the heading to 7, and runs the migration while every goose goes on serving.
 5. It clears the heading. Each goose hears the new version on its next honk; code that branches on `flock.Version()` takes the new path.
 
-If the leader dies mid-migration, the migration's transaction rolls back, and the next leader runs it again.
+If the leader dies mid-migration, the migration's transaction rolls back, and the next leader runs it again, whatever the weather: a rollback started meanwhile can't settle until the heading is cleared.
 
 A migration that fails leaves the schema as it was, as the flock migrates only in a transaction, and the leader logs why. It tries again after thirty seconds, then twice as long after each failure in a row, up to ten minutes; a release that fixes the migration migrates at the next try. `geese_flight` says what failed, how often, and when the next try is:
 
@@ -38,20 +38,24 @@ geese reads each migration (package goose's `Classify`), and runs only what keep
 
 | | |
 | --- | --- |
-| Making a table, and indexes on it | Nothing serving reads it yet. |
+| Making a table, and indexes on it | Nothing serving reads it yet. With `IF NOT EXISTS` the table may be an old one, so what else the migration does to it is held to the rules for a table in use. |
 | Adding a column that's nullable, or has a constant default | Old queries don't name it, and old inserts get the default. |
-| Adding a constraint `NOT VALID`, and validating it in a migration of its own | Neither checks every row while it holds up writes. |
+| Adding a constraint `NOT VALID`, and validating it in a migration of its own | Neither checks every row while it holds up writes. [New rows are checked at once](#constraints-and-the-code-already-serving). |
 | Adding a type, a sequence, a schema, an enum value or a comment | Nothing serving uses them. |
 | Building an index on a table in use, `CONCURRENTLY` | It doesn't block writes. Goose runs it outside a transaction, so the migration does only this, after `DROP INDEX CONCURRENTLY IF EXISTS` of the same index: a build that fails is tried again afresh. |
 | Dropping a table or a column every running image declares unused | [Below](#dropping-what-isnt-used). |
 
-Anything else, the flock won't run while it serves: a rename, a changed type, an index built on a table in use without `CONCURRENTLY`, a column with a default that isn't a constant or a constraint that checks every row, changes to data, and anything geese can't read for certain. `geese check` fails it in CI, and says why, unless the migration [asks for downtime](#migrations-with-downtime):
+Anything else, the flock won't run while it serves: a rename, a changed type, an index built on a table in use without `CONCURRENTLY`, a `serial` column, a column with a default that isn't a constant or a constraint that checks every row, changes to data, and anything geese can't read for certain. `geese check` fails it in CI, and says why, unless the migration [asks for downtime](#migrations-with-downtime):
 
 ```
 flight plan: migrations/00003_rename.sql would disrupt the flock: geese can't tell code already serving keeps working through "ALTER TABLE lists RENAME name TO title": make it in steps that do
 ```
 
 A migration still takes brief locks, as PostgreSQL alters a table only under one, and a query arriving while the lock is held waits the milliseconds it takes. But the migration waits at most fifty milliseconds for a lock, so queries never queue behind one it's still waiting for; it lets go when it doesn't get it, and tries again a moment later. A migration that can't get its locks fails like any other, and is tried again later.
+
+### Constraints and the code already serving
+
+geese reads what a migration does to the schema, not what your code writes. A constraint added `NOT VALID` skips the rows already there, but PostgreSQL holds every new row to it from that moment, and a unique index built `CONCURRENTLY` does too, even before it's finished. If the code already serving writes a row that breaks one, that write fails, and geese can't tell beforehand. So add one only once every image running writes rows that keep to it, and so does any image you'd roll back to: change the code in one release, and add the constraint in a later one. The same goes for a column whose type is a domain with a constraint or a default: adding one rewrites the table, and geese can't tell a domain by its name.
 
 ### Changing what code relies on
 
@@ -74,7 +78,7 @@ Whether code still uses a column is a fact about the images running, not about t
 
 and passes it on as `Config.Unused`, so each of its geese says so with every honk. A later release drops the column, and keeps declaring it. The leader drops it once every goose it hears declares it unused; while a goose of an older image that doesn't is still flying, the drop waits. An image that forgets holds the drop back; it never breaks.
 
-A declaration is a claim about an image's code, so the application's tests check it: `geesetest.DropUnused` drops what the flight plan declares from the test database, and the tests then run on the schema the drop will leave. A query that still reads the column, `SELECT *` included, fails there.
+A declaration is a claim about an image's code, so the application's tests check it: `geesetest.DropUnused` drops what the flight plan declares from the test database, and the tests then run on the schema the drop will leave. A query that still reads the column, `SELECT *` included, fails there. It passes over a name that's already gone, as in the release whose migration drops it.
 
 ## Migrations with downtime
 

@@ -15,7 +15,12 @@ func (f *Flock) Admit(parent context.Context) (ctx context.Context, release func
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if !f.Ready() {
-		f.groundLocked()
+		// Its deadline passed, and the timer hasn't said so yet. A goose already
+		// grounded isn't again: that would undo a honk under way, so a busy
+		// process refusing work would never get back in the air.
+		if f.ready.Load() {
+			f.groundLocked()
+		}
 		return nil, nil, ErrGrounded
 	}
 	if f.roostingFor != 0 {

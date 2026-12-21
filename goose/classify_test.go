@@ -43,6 +43,26 @@ DROP TABLE scratch;`, "", nil},
 ALTER TABLE lists ADD COLUMN note text DEFAULT 'not null; DROP TABLE lists';
 CREATE TABLE "odd;name" (id bigint);`, "", nil},
 
+		{"a table made if it isn't there", "-- +goose Up\nCREATE TABLE IF NOT EXISTS notes (id bigint);", "", nil},
+		{"new tables, one a partition of the other", `-- +goose Up
+CREATE TABLE events (id bigint) PARTITION BY RANGE (id);
+CREATE TABLE events_all (id bigint);
+ALTER TABLE events ATTACH PARTITION events_all DEFAULT;`, "", nil},
+		{"dropping a table that may not be new", `-- +goose Up
+CREATE TABLE IF NOT EXISTS lists (id bigint);
+DROP TABLE lists;`, "", []string{"lists"}},
+
+		{"a change to a table that may not be new", `-- +goose Up
+CREATE TABLE IF NOT EXISTS lists (id bigint);
+ALTER TABLE lists RENAME COLUMN name TO title;`, "can't tell", nil},
+		{"a table in use made a partition of a new one", `-- +goose Up
+CREATE TABLE events (id bigint) PARTITION BY RANGE (id);
+ALTER TABLE events ATTACH PARTITION lists DEFAULT;`, "may use", nil},
+		{"a table filled from a query", "-- +goose Up\nCREATE TABLE copy (a) AS SELECT name FROM lists;", "can't tell", nil},
+		{"a serial column", "-- +goose Up\nALTER TABLE lists ADD COLUMN n bigserial;", "rewrites the table", nil},
+		{"a serial column, not null", "-- +goose Up\nALTER TABLE lists ADD n SERIAL4 NOT NULL;", "rewrites the table", nil},
+		{"NOT NULL on a column that's there", "-- +goose Up\nALTER TABLE lists ADD NOT NULL name;", "can't tell", nil},
+		{"two changes, past a parenthesis in a quoted name", "-- +goose Up\nALTER TABLE lists ADD COLUMN \"a(\" text, DROP COLUMN name;", "more than one change", nil},
 		{"a cascade on a table", "-- +goose Up\nDROP TABLE invites CASCADE;", "can't tell", nil},
 		{"a constraint checked as it's added", "-- +goose Up\nALTER TABLE lists ADD CONSTRAINT named UNIQUE (name);", "can't tell", nil},
 		{"validating a constraint beside another change", `-- +goose Up
