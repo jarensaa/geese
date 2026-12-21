@@ -22,10 +22,12 @@ Whatever the transport, the rules are the same:
 mux := http.NewServeMux()
 mux.Handle("GET /api/capabilities", geesehttp.Capabilities(flock))
 mux.Handle("POST /api/posts/{id}/comments", geesehttp.Require(flock, "comments", addComment))
-server := &http.Server{Handler: geesehttp.Guard(flock, mux)}
+server := &http.Server{Handler: geesehttp.Guard(flock, mux), ReadHeaderTimeout: 10 * time.Second}
 ```
 
 `Guard` admits every request, WebSocket upgrades and streams of server-sent events included. Refusals, while a goose is grounded or the flock is down for a migration, are `503` with `Retry-After`; a feature that isn't on is `{"code": "feature_unavailable", ...}`.
+
+`Capabilities` and `Require` read the database on each request, over at most four connections per process that honks and migrations don't use. More requests than that wait their turn, so a flood of them can't use up the database's connections.
 
 ## gRPC
 

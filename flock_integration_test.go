@@ -814,3 +814,76 @@ func TestRollingBackAcrossLiveMigrations(t *testing.T) {
 		}
 	}
 }
+
+// However many requests read what the flock says, they share a few
+// connections, and neither a honk nor the leader waits behind them.
+func TestReadsNeverHoldUpTheFlock(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	conn, url := standIn(t, ctx)
+	live := joinServing(t, ctx, url, 1, ClearSkies{}, ledger{}, Capability{Name: "comments", MinimumSchema: 1})
+
+	// Every connection for reads is taken, and more requests wait.
+	reading, abandon := context.WithCancel(ctx)
+	defer abandon()
+	for range readConns {
+		held, err := live.reads.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer held.Close()
+		if err := held.PingContext(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const waiting = 50
+	refused := make(chan error, waiting)
+	for i := range waiting {
+		go func() {
+			var err error
+			if i%2 == 0 {
+				_, err = live.Capabilities(reading)
+			} else {
+				_, err = live.OldestPage(reading)
+			}
+			refused <- err
+		}()
+	}
+	for live.reads.Stats().WaitCount < waiting {
+		if ctx.Err() != nil {
+			t.Fatal("the reads didn't wait")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	var open int
+	if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid()`).Scan(&open); err != nil {
+		t.Fatal(err)
+	}
+	if open > readConns+flockConns {
+		t.Fatalf("a goose holds %d connections, want at most %d", open, readConns+flockConns)
+	}
+
+	step, stop := context.WithTimeout(ctx, 10*time.Second)
+	defer stop()
+	if err := live.Honk(step); err != nil {
+		t.Fatalf("a honk behind reads: %v", err)
+	}
+	if err := live.TryActivate(step); err != nil {
+		t.Fatalf("leading behind reads: %v", err)
+	}
+	var active bool
+	if err := conn.QueryRowContext(ctx, `SELECT 'comments' = ANY(active_capabilities) FROM geese_flight`).Scan(&active); err != nil || !active {
+		t.Fatalf("the leader didn't activate the capability: %v", err)
+	}
+
+	// Reads given up while they wait are their callers' errors, no more.
+	abandon()
+	for range waiting {
+		if err := <-refused; !errors.Is(err, context.Canceled) {
+			t.Fatalf("a read given up answered %v", err)
+		}
+	}
+	if !live.Ready() {
+		t.Fatal("reads given up grounded their goose")
+	}
+}
