@@ -1,0 +1,26 @@
+# Dependabot proposes updates of the Go modules and the GitHub Actions this
+# repository uses, weekly, three days after their release. Jensbot
+# (.github/jensbot.yml) approves and merges them, majors too, once the `go`
+# check passes, and asks its fixer App to adapt the code when one fails it.
+version: 2
+
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3
+    groups:
+      go:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3
+    groups:
+      actions:
+        update-types: [minor, patch]
