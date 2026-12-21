@@ -356,11 +356,11 @@ func (f *Flock) TryActivate(ctx context.Context) error {
 	if !f.Ready() {
 		return nil
 	}
-	currentActive, err := f.ActiveCapabilities(ctx)
+	current, err := f.readCapabilities(ctx, f.db)
 	if err != nil {
 		return err
 	}
-	if !slices.ContainsFunc(f.capabilities, func(capability Capability) bool { return !slices.Contains(currentActive, capability.Name) }) {
+	if !slices.ContainsFunc(f.capabilities, func(capability Capability) bool { return !slices.Contains(current.Active, capability.Name) }) {
 		return nil
 	}
 	leader, err := f.lead(ctx)

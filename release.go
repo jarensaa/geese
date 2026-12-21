@@ -64,7 +64,7 @@ func (f *Flock) OldestPage(ctx context.Context) (string, error) {
 		return "", ErrGrounded
 	}
 	var floor sql.NullInt64
-	if err := f.db.QueryRowContext(ctx, `SELECT oldest_page_major FROM geese_flight WHERE id=true`).Scan(&floor); err != nil {
+	if err := f.reads.QueryRowContext(ctx, `SELECT oldest_page_major FROM geese_flight WHERE id=true`).Scan(&floor); err != nil {
 		return "", err
 	}
 	return formatFloor(floor), nil

@@ -170,6 +170,17 @@ const (
 	retryLimit   = 10 * time.Minute
 )
 
+// How many connections a goose keeps. Reads that requests ask for (Capabilities,
+// Require, OldestPage) share a pool of their own, readConns at most, and wait
+// their turn: however many clients ask at once, they neither use up the
+// database's connections nor keep a honk waiting for one. The flock's own work
+// needs few, and keeps them open: a honk's, the leader's lock's, and the
+// leader's decisions'.
+const (
+	readConns  = 4
+	flockConns = 3
+)
+
 // retryIn is how long the next attempt waits after failures in a row.
 func retryIn(failures int) time.Duration {
 	wait := retryAfter
@@ -185,7 +196,8 @@ func retryIn(failures int) time.Duration {
 // of database work enters through Admit; a goose that can't keep its place
 // cancels what it admitted.
 type Flock struct {
-	db           *sql.DB
+	db           *sql.DB // the flock's own work: honking and leading
+	reads        *sql.DB // what requests read
 	id           string
 	name         string
 	release      sql.NullInt64
@@ -251,15 +263,23 @@ func Join(ctx context.Context, config Config) (*Flock, error) {
 		db.Close()
 		return nil, err
 	}
-	f := &Flock{db: db, id: uuid.NewString(), name: config.Name, release: ReleaseMajor(config.Release), window: config.Window, weather: config.Weather,
+	db.SetMaxIdleConns(flockConns)
+	// Connects once something is read.
+	reads := stdlib.OpenDB(*parsed)
+	reads.SetMaxOpenConns(readConns)
+	reads.SetMaxIdleConns(readConns)
+	reads.SetConnMaxIdleTime(time.Minute)
+	f := &Flock{db: db, reads: reads, id: uuid.NewString(), name: config.Name, release: ReleaseMajor(config.Release), window: config.Window, weather: config.Weather,
 		migrator: config.Migrator, capabilities: slices.Clone(config.Capabilities), retired: retired, unused: append([]string{}, config.Unused...),
 		dbConfig: parsed, requests: map[uint64]context.CancelFunc{}}
 	if err := f.bootstrap(ctx); err != nil {
 		db.Close()
+		reads.Close()
 		return nil, err
 	}
 	if err := f.Honk(ctx); err != nil {
 		db.Close()
+		reads.Close()
 		return nil, err
 	}
 	return f, nil
@@ -290,6 +310,7 @@ func (f *Flock) Land() {
 	defer cancel()
 	_, _ = f.db.ExecContext(ctx, `DELETE FROM geese_flock WHERE id=$1`, f.id)
 	_ = f.db.Close()
+	_ = f.reads.Close()
 }
 
 // ground takes this goose out of the air: nothing is admitted, and what was
@@ -388,12 +409,19 @@ type Capabilities struct {
 // refusing what isn't on) use the same read. A read that fails, as when the
 // request asking went away, is the caller's error; only finding that this
 // image can't serve what's active grounds the goose. Honking answers for the
-// database's health.
+// database's health. Reads wait their turn for a few connections, so ctx should
+// end with the request.
 func (f *Flock) Capabilities(ctx context.Context) (Capabilities, error) {
+	return f.readCapabilities(ctx, f.reads)
+}
+
+// readCapabilities is Capabilities, on a connection of db: the leader reads on
+// the flock's own, so it never waits behind requests.
+func (f *Flock) readCapabilities(ctx context.Context, db *sql.DB) (Capabilities, error) {
 	if !f.Ready() {
 		return Capabilities{}, ErrGrounded
 	}
-	tx, err := f.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return Capabilities{}, err
 	}
